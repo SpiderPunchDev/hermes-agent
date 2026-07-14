@@ -1533,11 +1533,92 @@ class TestGitDestructiveOps:
         dangerous, _, _ = detect_dangerous_command(cmd)
         assert dangerous is False
 
-    def test_safe_git_push_not_flagged(self):
-        """Normal push without --force must not be flagged."""
-        cmd = "git push origin main"
-        dangerous, _, _ = detect_dangerous_command(cmd)
+    def test_git_push_to_main_requires_approval(self):
+        """POLICY 2026-07-12 (re-scoped same day): pushes that can land on
+        main/master require approval; feature-branch pushes flow freely. The
+        merge/PR review is the human control point, and with GitHub branch
+        protection not enabled an ungated push to main would bypass it.
+        """
+        for cmd in (
+            "git push origin main",
+            "git push origin HEAD:main",
+            "git push upstream mybranch:master",
+            "git -C C:/Git/Reprint push origin main",
+        ):
+            dangerous, _, desc = detect_dangerous_command(cmd)
+            assert dangerous is True, cmd
+            assert "main" in desc.lower()
+
+    def test_git_push_ambiguous_target_requires_approval(self):
+        """Bare `git push` / `git push <remote>` resolve the target from the
+        CURRENT branch, which the pattern cannot see — so they prompt and the
+        message tells the agent to name the branch."""
+        for cmd in ("git push", "git push -u", "git push origin", "git -C C:/Git/Reprint push origin"):
+            dangerous, _, desc = detect_dangerous_command(cmd)
+            assert dangerous is True, cmd
+            assert "branch" in desc.lower()
+
+    def test_git_push_feature_branch_not_flagged(self):
+        """Explicit feature-branch pushes are the sanctioned PR workflow."""
+        for cmd in (
+            "git push origin feat/board-catalog-thumbs",
+            "git push -u origin feat/board-catalog-thumbs",
+            "git -C C:/Git/Reprint-wt push origin fix/thumbnail-cache",
+        ):
+            dangerous, _, _ = detect_dangerous_command(cmd)
+            assert dangerous is False, cmd
+
+    def test_git_force_push_keeps_distinct_pattern_key(self):
+        """Force push must keep its own key so an 'always' approval of
+        main-targeting pushes never silently covers history rewrites."""
+        _, plain_key, _ = detect_dangerous_command("git push origin main")
+        _, force_key, _ = detect_dangerous_command("git push --force origin main")
+        assert plain_key != force_key
+        assert "force" in force_key.lower()
+
+    def test_git_stash_push_not_flagged(self):
+        """`git stash push` is a local operation — must not match the push gate."""
+        dangerous, _, _ = detect_dangerous_command("git stash push -u -m wip")
         assert dangerous is False
+
+    def test_git_log_mentioning_push_not_flagged(self):
+        dangerous, _, _ = detect_dangerous_command("git log --grep push --oneline")
+        assert dangerous is False
+
+
+class TestGitHubPublicationBoundaries:
+    """Merging and approving PRs land work on main under the operator's
+    identity — human-approval boundaries (2026-07-12). PR creation is
+    deliberately NOT gated: opening a PR for review is the sanctioned flow.
+    """
+
+    def test_gh_pr_create_not_flagged(self):
+        dangerous, _, _ = detect_dangerous_command(
+            'gh pr create --title "feat: x" --body "..."'
+        )
+        assert dangerous is False
+
+    def test_gh_pr_merge_requires_approval(self):
+        dangerous, _, desc = detect_dangerous_command("gh pr merge 26 --squash")
+        assert dangerous is True
+        assert "merge" in desc.lower()
+
+    def test_gh_pr_review_approve_requires_approval(self):
+        dangerous, _, desc = detect_dangerous_command("gh pr review 26 --approve")
+        assert dangerous is True
+        assert "approve" in desc.lower()
+
+    def test_gh_api_pr_merge_requires_approval(self):
+        dangerous, _, desc = detect_dangerous_command(
+            "gh api -X PUT repos/JacKAsterisK/Reprint/pulls/26/merge"
+        )
+        assert dangerous is True
+        assert "merge" in desc.lower()
+
+    def test_gh_pr_view_and_comment_not_flagged(self):
+        for cmd in ("gh pr view 26", "gh pr comment 26 --body done", "gh pr review 26 --comment -b looks"):
+            dangerous, _, _ = detect_dangerous_command(cmd)
+            assert dangerous is False, cmd
 
     def test_git_branch_lowercase_d_also_flagged(self):
         """git branch -d triggers approval too — IGNORECASE is global.
@@ -2082,11 +2163,15 @@ class TestApprovalTimeoutIsNotConsent:
         os.environ.pop("HERMES_CRON_SESSION", None)
         os.environ["HERMES_GATEWAY_SESSION"] = "1"
         os.environ["HERMES_SESSION_KEY"] = self.SESSION_KEY
+        self._session_token = mod.set_current_session_key(self.SESSION_KEY)
 
     def teardown_method(self):
         from tools import approval as mod
         mod._gateway_queues.clear()
         mod._gateway_notify_cbs.clear()
+        if getattr(self, "_session_token", None) is not None:
+            mod.reset_current_session_key(self._session_token)
+            self._session_token = None
         for k, v in self._saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -2117,6 +2202,11 @@ class TestApprovalTimeoutIsNotConsent:
         assert result.get("outcome") == "timeout"
         # The notify_cb DID fire — we did try to ask the user.
         assert len(notified) == 1
+        assert notified[0].get("approval_id")
+        assert notified[0].get("session_key") == self.SESSION_KEY
+        assert notified[0].get("timeout_seconds") == 1
+        assert notified[0].get("expires_at", 0) > notified[0].get("created_at", 0)
+        assert result.get("approval_id") == notified[0].get("approval_id")
 
     def test_timeout_message_is_emphatic_against_retry_and_rephrase(self, monkeypatch):
         """The BLOCKED message must explicitly tell the agent not to rephrase.
@@ -2200,6 +2290,8 @@ class TestApprovalTimeoutIsNotConsent:
         assert last_post.get("choice") == "timeout", (
             f"hook choice should be 'timeout' on no-response, got {last_post.get('choice')!r}"
         )
+        assert last_post.get("approval_id")
+        assert last_post.get("session_key") == self.SESSION_KEY
 
 
 class TestTirithImportErrorFailOpenPolicy:

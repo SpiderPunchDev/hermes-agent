@@ -1,0 +1,40 @@
+name: portal-platform
+label: Reprint Portal
+kind: platform
+version: 1.0.0
+description: >
+  Reprint Portal board-chat + work-queue gateway adapter. Makes each MosaicBoard a
+  persistent SPHelper chat surface (channel id portal:board:<slug>) and each SPHelper
+  Work API item a guarded work session (portal:work:<uid>): the portal POSTs user
+  messages and work events to this adapter's inbound HTTP listener, and the adapter
+  posts SPHelper's replies back to the portal chat / work comment APIs. Work-channel
+  LLM and tool traffic is mirrored to the portal activity log (model + token counts)
+  for the /admin/work review pages, and work specs are wrapped in a prompt-injection
+  guard. Images are created through the portal generation queue, not chat attachments.
+author: Hermes Agent
+requires_env:
+  - name: PORTAL_CHAT_TOKEN
+    description: "Shared secret validating inbound POSTs from the portal (matches the portal's HERMES_CHAT_WEBHOOK_TOKEN)."
+    prompt: "Portal chat shared token"
+    password: true
+optional_env:
+  - name: PORTAL_BASE_URL
+    description: "Reprint Portal base URL for outbound replies (default http://127.0.0.1:5096)."
+    prompt: "Portal base URL"
+    password: false
+  - name: PORTAL_CHAT_API_KEY_FILE
+    description: "Path to a file holding a writable portal API key used to post SPHelper replies. Defaults to the sphelper worker key file."
+    prompt: "Portal API key file path"
+    password: false
+  - name: PORTAL_CHAT_LISTEN_HOST
+    description: "Host for the inbound listener (default 127.0.0.1)."
+    prompt: "Inbound listen host"
+    password: false
+  - name: PORTAL_CHAT_LISTEN_PORT
+    description: "Port for the inbound listener (default 5099). The portal's HERMES_CHAT_WEBHOOK_URL points here at /inbound."
+    prompt: "Inbound listen port"
+    password: false
+  - name: PORTAL_CHAT_ALLOWED_USERS
+    description: "Comma-separated portal usernames allowed to chat (defense-in-depth; the portal already enforces its own allow-list)."
+    prompt: "Allowed portal users (comma-separated)"
+    password: false

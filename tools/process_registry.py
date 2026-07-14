@@ -1912,8 +1912,8 @@ def _format_async_delegation(evt: dict) -> str:
     supplied, toolsets, role, model) plus dispatch time, status, and the
     complete result summary. When this re-enters the conversation the agent
     may be deep in unrelated context and won't remember why the subagent
-    existed, so the block is written to stand entirely on its own — enough to
-    use the result OR re-dispatch if the world has moved on.
+    existed, so the block is written to stand entirely on its own while making
+    the one-shot completion boundary explicit.
     """
     import time as _time
 
@@ -1945,8 +1945,10 @@ def _format_async_delegation(evt: dict) -> str:
             f"[ASYNC DELEGATION BATCH COMPLETE — {deleg_id}]",
             f"A background fan-out of {n} subagent(s) you dispatched earlier "
             "has finished. All ran in parallel and waited on each other; their "
-            "consolidated results are below. You may have moved on since "
-            "dispatching — act on these or re-dispatch if things have changed.",
+            "consolidated results are below. Treat this as a one-shot completion: "
+            "use the results if they are still relevant, but do not dispatch "
+            "another background delegation from this synthetic completion turn. "
+            "If more review is needed, explain why and wait for a real user message.",
             "",
         ]
         if isinstance(dispatched_at, (int, float)):
@@ -2001,9 +2003,11 @@ def _format_async_delegation(evt: dict) -> str:
 
     lines = [
         f"[ASYNC DELEGATION COMPLETE — {deleg_id}]",
-        "A background subagent you dispatched earlier has finished. You may "
-        "have moved on since dispatching it; the full task source is below so "
-        "you can act on the result or re-dispatch if things have changed.",
+        "A background subagent you dispatched earlier has finished. Treat this "
+        "as a one-shot completion: use the result if it is still relevant, but "
+        "do not dispatch another background delegation from this synthetic "
+        "completion turn. If more review is needed, explain why and wait for a "
+        "real user message.",
         "",
     ]
     if isinstance(dispatched_at, (int, float)):

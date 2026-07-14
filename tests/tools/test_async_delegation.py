@@ -422,6 +422,60 @@ def test_run_agent_dispatch_forces_background():
         assert captured["background"] is False
 
 
+def test_completion_turn_cannot_spawn_another_background_delegation():
+    """A synthetic completion may use its result, but cannot self-propagate."""
+    import json
+    from unittest.mock import patch
+
+    import run_agent
+    from gateway.session_context import (
+        bind_async_delegation_completion_turn,
+        reset_async_delegation_completion_turn,
+    )
+
+    class _FakeAgent:
+        _delegate_depth = 0
+
+    with patch("tools.delegate_tool.delegate_task", return_value="{}") as delegate:
+        token = bind_async_delegation_completion_turn(True)
+        try:
+            result = run_agent.AIAgent._dispatch_delegate_task(
+                _FakeAgent(), {"goal": "review the review"}
+            )
+        finally:
+            reset_async_delegation_completion_turn(token)
+
+        payload = json.loads(result)
+        assert payload["status"] == "rejected"
+        assert "cannot dispatch another background delegation" in payload["error"]
+        delegate.assert_not_called()
+
+
+def test_completion_turn_still_allows_synchronous_subagent_orchestration():
+    """The guard must not break depth>0 workers that return in the same turn."""
+    from unittest.mock import patch
+
+    import run_agent
+    from gateway.session_context import (
+        bind_async_delegation_completion_turn,
+        reset_async_delegation_completion_turn,
+    )
+
+    class _FakeSubagent:
+        _delegate_depth = 1
+
+    with patch("tools.delegate_tool.delegate_task", return_value="{}") as delegate:
+        token = bind_async_delegation_completion_turn(True)
+        try:
+            run_agent.AIAgent._dispatch_delegate_task(
+                _FakeSubagent(), {"goal": "bounded worker"}
+            )
+        finally:
+            reset_async_delegation_completion_turn(token)
+
+        assert delegate.call_args.kwargs["background"] is False
+
+
 def test_dispatch_never_forwards_model_toolsets():
     """The model has no toolsets argument — subagents always inherit the
     parent's toolsets. Even if a model smuggles a `toolsets` key into the
@@ -567,6 +621,121 @@ def test_gateway_formatter_renders_async_block():
     assert "ASYNC DELEGATION COMPLETE" in txt
     assert "Found the bug in test_foo" in txt
     assert "Investigate flaky test" in txt
+    assert "one-shot completion" in txt
+    assert "wait for a real user message" in txt
+    assert "re-dispatch if things have changed" not in txt
+
+
+def test_gateway_batch_formatter_enforces_one_shot_boundary():
+    from gateway.run import _format_gateway_process_notification
+
+    txt = _format_gateway_process_notification(_make_async_evt(
+        is_batch=True,
+        goals=["review deployment"],
+        results=[{
+            "task_index": 0,
+            "status": "completed",
+            "summary": "review passed",
+            "duration_seconds": 3.0,
+        }],
+    ))
+
+    assert "ASYNC DELEGATION BATCH COMPLETE" in txt
+    assert "one-shot completion" in txt
+    assert "wait for a real user message" in txt
+    assert "re-dispatch if things have changed" not in txt
+
+
+def test_gateway_detects_completion_superseded_by_real_user_message():
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    evt = _make_async_evt()
+    runner._latest_external_message_at = {evt["session_key"]: 1001.0}
+    assert runner._async_delegation_is_superseded(evt) is True
+
+    runner._latest_external_message_at[evt["session_key"]] = 999.0
+    assert runner._async_delegation_is_superseded(evt) is False
+
+
+@pytest.mark.asyncio
+async def test_gateway_delivers_superseded_completion_without_agent_turn():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    adapter = SimpleNamespace(send=AsyncMock(), handle_message=AsyncMock())
+    runner.adapters = {Platform.DISCORD: adapter}
+    runner._profile_adapters = {}
+    evt = _make_async_evt(
+        session_key="agent:main:discord:thread:1526661054757605457:1526661054757605457"
+    )
+    runner._enrich_async_delegation_routing(evt)
+
+    await runner._deliver_superseded_async_delegation("review result", evt)
+
+    adapter.handle_message.assert_not_awaited()
+    adapter.send.assert_awaited_once()
+    chat_id, content = adapter.send.await_args.args
+    assert chat_id == "1526661054757605457"
+    assert "did not open another agent turn or take further action" in content
+    assert "review result" in content
+
+
+@pytest.mark.asyncio
+async def test_gateway_marks_injected_async_completion_turn():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    adapter = SimpleNamespace(handle_message=AsyncMock())
+    runner.adapters = {Platform.DISCORD: adapter}
+    evt = _make_async_evt(
+        session_key="agent:main:discord:thread:123:123"
+    )
+    runner._enrich_async_delegation_routing(evt)
+
+    await runner._inject_watch_notification("review result", evt)
+
+    injected = adapter.handle_message.await_args.args[0]
+    assert injected.internal is True
+    assert injected.metadata["hermes_internal_event_type"] == "async_delegation"
+
+
+@pytest.mark.asyncio
+async def test_gateway_binds_completion_context_for_agent_tools():
+    from types import SimpleNamespace
+
+    from gateway.run import GatewayRunner
+    from gateway.session_context import async_delegation_completion_turn_active
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = SimpleNamespace(multiplex_profiles=False)
+    observed = []
+
+    async def _fake_run_agent_inner(*args, **kwargs):
+        observed.append(async_delegation_completion_turn_active())
+        return {"final_response": "done"}
+
+    runner._run_agent_inner = _fake_run_agent_inner
+    result = await runner._run_agent(
+        message="review result",
+        context_prompt="",
+        history=[],
+        source=SimpleNamespace(),
+        session_id="session-1",
+        async_delegation_completion_turn=True,
+    )
+
+    assert result["final_response"] == "done"
+    assert observed == [True]
+    assert async_delegation_completion_turn_active() is False
 
 
 def test_gateway_watch_drain_requeues_async_without_looping():

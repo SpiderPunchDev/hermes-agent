@@ -5673,6 +5673,19 @@ class AIAgent:
         #     gateway session the async result would route back to.
         # The schema-level `background` param is intentionally ignored here.
         _is_subagent = getattr(self, "_delegate_depth", 0) > 0
+        if not _is_subagent:
+            from gateway.session_context import async_delegation_completion_turn_active
+
+            if async_delegation_completion_turn_active():
+                return json.dumps({
+                    "status": "rejected",
+                    "error": (
+                        "An async delegation completion turn cannot dispatch another "
+                        "background delegation. Use or summarize the completed result "
+                        "once, then wait for a real user message before starting another "
+                        "review cycle."
+                    ),
+                })
         return _delegate_task(
             goal=function_args.get("goal"),
             context=function_args.get("context"),

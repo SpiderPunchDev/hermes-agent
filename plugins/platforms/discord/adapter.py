@@ -3743,61 +3743,36 @@ class DiscordAdapter(BasePlatformAdapter):
             return await super().send_document(chat_id, file_path, caption, file_name, reply_to, metadata=metadata)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """Start a persistent typing indicator for a channel.
+        """Emit a single Discord typing event.
 
-        Discord's TYPING_START gateway event is unreliable in DMs for bots.
-        Instead, start a background loop that hits the typing endpoint every
-        12 seconds (typing indicator lasts ~10s).  The loop is cancelled when
-        stop_typing() is called (after the response is sent).
-
-        Rate-limit handling: if a 429 is encountered, the loop logs a
-        warning, sleeps for the ``retry_after`` duration (or a sensible
-        default), and continues — it does NOT die on a single rate-limit
-        hit.  Only CancelledError (from stop_typing) stops the loop.
+        The generic BasePlatformAdapter keep-typing loop owns refresh cadence
+        and cancellation. Keeping this adapter one-shot prevents a Discord
+        background task from showing stale "typing" after a response is sent.
         """
         if not self._client:
             return
-        # Don't start a duplicate loop
-        if chat_id in self._typing_tasks:
-            return
-
-        async def _typing_loop() -> None:
-            try:
-                while True:
-                    try:
-                        route = discord.http.Route(
-                            "POST", "/channels/{channel_id}/typing",
-                            channel_id=chat_id,
-                        )
-                        await self._client.http.request(route)
-                    except asyncio.CancelledError:
-                        return
-                    except Exception as e:
-                        # Don't die on 429 — backoff and continue
-                        retry_after = self._extract_discord_retry_after(e)
-                        if retry_after is not None:
-                            logger.warning(
-                                "Typing indicator rate-limited for %s; retrying in %.1fs",
-                                chat_id, retry_after,
-                            )
-                        else:
-                            logger.debug(
-                                "Discord typing indicator failed for %s: %s",
-                                chat_id, e,
-                            )
-                            return
-                        await asyncio.sleep(retry_after)
-                        continue
-                    await asyncio.sleep(12)
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._typing_tasks.pop(chat_id, None)
-
-        self._typing_tasks[chat_id] = asyncio.create_task(_typing_loop())
-
+        try:
+            route = discord.http.Route(
+                "POST", "/channels/{channel_id}/typing",
+                channel_id=chat_id,
+            )
+            await self._client.http.request(route)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            retry_after = self._extract_discord_retry_after(e)
+            if retry_after is not None:
+                logger.warning(
+                    "Discord typing indicator rate-limited for %s; retry after %.1fs",
+                    chat_id, retry_after,
+                )
+            else:
+                logger.debug(
+                    "Discord typing indicator failed for %s: %s",
+                    chat_id, e,
+                )
     async def stop_typing(self, chat_id: str) -> None:
-        """Stop the persistent typing indicator for a channel."""
+        """Stop any legacy background typing task for a channel."""
         task = self._typing_tasks.pop(chat_id, None)
         if task:
             task.cancel()
@@ -5485,13 +5460,21 @@ class DiscordAdapter(BasePlatformAdapter):
             reason_display = str(description or "dangerous command")
             if len(reason_display) > reason_budget:
                 reason_display = reason_display[: reason_budget - 15] + "... [truncated]"
+            approval_id = metadata.get("approval_id") if metadata else None
+            timeout_seconds = metadata.get("approval_timeout_seconds") if metadata else None
+            id_line = f"\n**Approval ID:** `{approval_id}`" if approval_id else ""
+            timeout_line = (
+                f"\n**Expires:** {timeout_seconds}s"
+                if isinstance(timeout_seconds, int) and timeout_seconds > 0
+                else ""
+            )
 
             prompt_prefix = (
                 "⚠️ **Command Approval Required**\n\n"
                 "Do you want Hermes to run this command?\n\n"
                 "**Requested command:**\n```bash\n"
             )
-            prompt_tail = f"\n```\n**Reason:** {reason_display}"
+            prompt_tail = f"\n```\n**Reason:** {reason_display}{id_line}{timeout_line}"
             truncated_suffix = "\n... [truncated]"
             command_budget = max(0, self.MAX_MESSAGE_LENGTH - len(prompt_prefix) - len(prompt_tail))
             content_cmd_display = str(command or "")
@@ -5514,12 +5497,26 @@ class DiscordAdapter(BasePlatformAdapter):
                 color=discord.Color.orange(),
             )
             embed.add_field(name="Reason", value=reason_display, inline=False)
+            if approval_id:
+                embed.add_field(name="Approval ID", value=f"`{approval_id}`", inline=True)
+            if isinstance(timeout_seconds, int) and timeout_seconds > 0:
+                embed.add_field(name="Expires", value=f"{timeout_seconds}s", inline=True)
+            if approval_id:
+                embed.add_field(
+                    name="Text fallback",
+                    value=(
+                        f"`/approve {approval_id}`, `/approve {approval_id} session`, "
+                        f"`/approve {approval_id} always`, or `/deny {approval_id}`"
+                    ),
+                    inline=False,
+                )
 
             require_admin, admin_user_ids = _resolve_exec_approval_admin_gate(
                 getattr(self.config, "extra", None)
             )
             view = ExecApprovalView(
                 session_key=session_key,
+                approval_id=approval_id,
                 allowed_user_ids=self._allowed_user_ids,
                 allowed_role_ids=self._allowed_role_ids,
                 require_admin=require_admin,
@@ -6706,11 +6703,13 @@ def _define_discord_view_classes() -> None:
             session_key: str,
             allowed_user_ids: set,
             allowed_role_ids: Optional[set] = None,
+            approval_id: Optional[str] = None,
             require_admin: bool = False,
             admin_user_ids: Optional[set] = None,
         ):
             super().__init__(timeout=_read_discord_prompt_timeout())
             self.session_key = session_key
+            self.approval_id = approval_id
             self.allowed_user_ids = allowed_user_ids
             self.allowed_role_ids = allowed_role_ids or set()
             # Opt-in admin gate for exec approval (default off → user-scope,
@@ -6789,10 +6788,17 @@ def _define_discord_view_classes() -> None:
             # Unblock the waiting agent thread via the gateway approval queue
             try:
                 from tools.approval import resolve_gateway_approval
-                count = resolve_gateway_approval(self.session_key, choice)
+                if self.approval_id:
+                    count = resolve_gateway_approval(
+                        self.session_key,
+                        choice,
+                        approval_id=self.approval_id,
+                    )
+                else:
+                    count = resolve_gateway_approval(self.session_key, choice)
                 logger.info(
-                    "Discord button resolved %d approval(s) for session %s (choice=%s, user=%s)",
-                    count, self.session_key, choice, interaction.user.display_name,
+                    "Discord button resolved %d approval(s) for session %s (approval_id=%s, choice=%s, user=%s)",
+                    count, self.session_key, self.approval_id, choice, interaction.user.display_name,
                 )
             except Exception as exc:
                 logger.error("Failed to resolve gateway approval from button: %s", exc)
@@ -7918,40 +7924,55 @@ async def _standalone_send(
 
             url = f"https://discord.com/api/v10/channels/{chat_id}/messages"
 
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
-            # Send text message (skip if empty and media is present)
-            if message.strip() or not media_files:
-                async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
-                    if resp.status not in {200, 201}:
-                        body = await _standalone_read_text_limited(
-                            resp,
-                            _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES,
-                        )
-                        return {"error": f"Discord API error ({resp.status}): {body}"}
-                    last_data = await _standalone_read_json_limited(
-                        resp,
-                        _DISCORD_STANDALONE_JSON_BODY_LIMIT_BYTES,
-                    )
-
-            # Send each media file as a separate multipart upload
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), **_sess_kw) as session:
+            # Filter media once. Discord permits up to 10 attachments per
+            # message; send each chunk as one multipart request so image
+            # batches render as grouped attachments instead of one message per
+            # MEDIA tag.
+            valid_media = []
             for media_path, _is_voice in media_files:
                 if not os.path.exists(media_path):
                     warning = f"Media file not found, skipping: {media_path}"
                     logger.warning(warning)
                     warnings.append(warning)
                     continue
-                try:
-                    form = aiohttp.FormData()
-                    filename = os.path.basename(media_path)
-                    with open(media_path, "rb") as f:
-                        form.add_field("files[0]", f, filename=filename)
+                valid_media.append(media_path)
+
+            if valid_media:
+                chunks = [valid_media[i:i + 10] for i in range(0, len(valid_media), 10)]
+                for chunk_idx, media_chunk in enumerate(chunks):
+                    try:
+                        attachments_meta = [
+                            {"id": idx, "filename": os.path.basename(path)}
+                            for idx, path in enumerate(media_chunk)
+                        ]
+                        payload = {
+                            "content": message if chunk_idx == 0 else "",
+                            "attachments": attachments_meta,
+                        }
+                        form = aiohttp.FormData()
+                        form.add_field(
+                            "payload_json",
+                            json.dumps(payload),
+                            content_type="application/json",
+                        )
+                        for idx, media_path in enumerate(media_chunk):
+                            with open(media_path, "rb") as f:
+                                form.add_field(
+                                    f"files[{idx}]",
+                                    f.read(),
+                                    filename=os.path.basename(media_path),
+                                )
                         async with session.post(url, headers=auth_headers, data=form, **_req_kw) as resp:
                             if resp.status not in {200, 201}:
                                 body = await _standalone_read_text_limited(
                                     resp,
                                     _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES,
                                 )
-                                warning = _standalone_sanitize_error(f"Failed to send media {media_path}: Discord API error ({resp.status}): {body}")
+                                warning = _standalone_sanitize_error(
+                                    f"Failed to send Discord media batch {chunk_idx + 1}/{len(chunks)}: "
+                                    f"Discord API error ({resp.status}): {body}"
+                                )
                                 logger.error(warning)
                                 warnings.append(warning)
                                 continue
@@ -7959,10 +7980,27 @@ async def _standalone_send(
                                 resp,
                                 _DISCORD_STANDALONE_JSON_BODY_LIMIT_BYTES,
                             )
-                except Exception as e:
-                    warning = _standalone_sanitize_error(f"Failed to send media {media_path}: {e}")
-                    logger.error(warning)
-                    warnings.append(warning)
+                    except Exception as e:
+                        warning = _standalone_sanitize_error(
+                            f"Failed to send Discord media batch {chunk_idx + 1}/{len(chunks)}: {e}"
+                        )
+                        logger.error(warning)
+                        warnings.append(warning)
+            else:
+                # Text-only send, or the fallback when every media path was
+                # invalid.
+                if message.strip() or not media_files:
+                    async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
+                        if resp.status not in {200, 201}:
+                            body = await _standalone_read_text_limited(
+                                resp,
+                                _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES,
+                            )
+                            return {"error": f"Discord API error ({resp.status}): {body}"}
+                        last_data = await _standalone_read_json_limited(
+                            resp,
+                            _DISCORD_STANDALONE_JSON_BODY_LIMIT_BYTES,
+                        )
 
         if last_data is None:
             error = "No deliverable text or media remained after processing"

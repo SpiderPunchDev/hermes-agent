@@ -42,6 +42,7 @@ if _DEBUG_INTERRUPT:
 # Thread-local activity callback.  The agent sets this before a tool call so
 # long-running _wait_for_process loops can report liveness to the gateway.
 _activity_callback_local = threading.local()
+_liveness_callback_local = threading.local()
 
 
 def set_activity_callback(cb: Callable[[str], None] | None) -> None:
@@ -51,6 +52,26 @@ def set_activity_callback(cb: Callable[[str], None] | None) -> None:
 
 def _get_activity_callback() -> Callable[[str], None] | None:
     return getattr(_activity_callback_local, "callback", None)
+
+
+def set_liveness_callback(cb: Callable[[str], None] | None) -> None:
+    """Register a secondary liveness callback for the current tool call."""
+    _liveness_callback_local.callback = cb
+
+
+def _get_liveness_callback() -> Callable[[str], None] | None:
+    return getattr(_liveness_callback_local, "callback", None)
+
+
+def touch_activity_now(label: str) -> None:
+    """Fire registered activity callbacks immediately."""
+    callbacks = (_get_activity_callback(), _get_liveness_callback())
+    for cb in callbacks:
+        if cb:
+            try:
+                cb(label)
+            except Exception:
+                pass
 
 
 def touch_activity_if_due(
@@ -70,13 +91,8 @@ def touch_activity_if_due(
     if now - state["last_touch"] < interval:
         return
     state["last_touch"] = now
-    try:
-        cb = _get_activity_callback()
-        if cb:
-            elapsed = int(now - state["start"])
-            cb(f"{label} ({elapsed}s elapsed)")
-    except Exception:
-        pass
+    elapsed = int(now - state["start"])
+    touch_activity_now(f"{label} ({elapsed}s elapsed)")
 
 
 def get_sandbox_dir() -> Path:
@@ -544,7 +560,14 @@ class BaseEnvironment(ABC):
     # Process lifecycle
     # ------------------------------------------------------------------
 
-    def _wait_for_process(self, proc: ProcessHandle, timeout: int = 120) -> dict:
+    def _wait_for_process(
+        self,
+        proc: ProcessHandle,
+        timeout: int = 120,
+        *,
+        reset_timeout_on_output: bool = False,
+        hard_timeout: float | None = None,
+    ) -> dict:
         """Poll-based wait with interrupt checking and stdout draining.
 
         Shared across all backends — not overridden.
@@ -552,6 +575,12 @@ class BaseEnvironment(ABC):
         Fires the ``activity_callback`` (if set on this instance) every 10s
         while the process is running so the gateway's inactivity timeout
         doesn't kill long-running commands.
+
+        When ``reset_timeout_on_output`` is true, *timeout* is an inactivity
+        limit: each stdout/stderr chunk extends the deadline. ``hard_timeout``
+        remains an absolute runtime ceiling so a noisy command cannot run
+        forever. Foreground terminal calls use this mode; internal snapshot
+        operations retain the original wall-clock timeout behavior.
 
         Also wraps the poll loop in a ``try/finally`` that guarantees we
         call ``self._kill_process(proc)`` if we exit via ``KeyboardInterrupt``
@@ -561,6 +590,16 @@ class BaseEnvironment(ABC):
         ``sleep 300``-survives-30-min bug Physikal and I both hit.
         """
         output_chunks: list[str] = []
+        started_at = time.monotonic()
+        output_activity = {"last": started_at}
+        output_activity_lock = threading.Lock()
+
+        def _append_output(text: str) -> None:
+            if not text:
+                return
+            output_chunks.append(text)
+            with output_activity_lock:
+                output_activity["last"] = time.monotonic()
 
         # Non-blocking drain via select().
         #
@@ -601,16 +640,16 @@ class BaseEnvironment(ABC):
                     if piece is None:
                         continue
                     if isinstance(piece, bytes):
-                        output_chunks.append(decoder.decode(piece))
+                        _append_output(decoder.decode(piece))
                     else:
-                        output_chunks.append(str(piece))
+                        _append_output(str(piece))
             except Exception:
                 pass
             finally:
                 try:
                     tail = decoder.decode(b"", final=True)
                     if tail:
-                        output_chunks.append(tail)
+                        _append_output(tail)
                 except Exception:
                     pass
 
@@ -641,14 +680,14 @@ class BaseEnvironment(ABC):
                         chunk = os.read(fd, 4096)
                         if not chunk:
                             break
-                        output_chunks.append(decoder.decode(chunk))
+                        _append_output(decoder.decode(chunk))
                 except (ValueError, OSError):
                     pass
                 finally:
                     try:
                         tail = decoder.decode(b"", final=True)
                         if tail:
-                            output_chunks.append(tail)
+                            _append_output(tail)
                     except Exception:
                         pass
                 return
@@ -666,7 +705,7 @@ class BaseEnvironment(ABC):
                             break
                         if not chunk:
                             break  # true EOF — all writers closed
-                        output_chunks.append(decoder.decode(chunk))
+                        _append_output(decoder.decode(chunk))
                         idle_after_exit = 0
                     elif proc.poll() is not None:
                         # bash is gone and the pipe was idle for ~100ms.  Give
@@ -682,18 +721,31 @@ class BaseEnvironment(ABC):
                 try:
                     tail = decoder.decode(b"", final=True)
                     if tail:
-                        output_chunks.append(tail)
+                        _append_output(tail)
                 except Exception:
                     pass
 
         drain_thread = threading.Thread(target=_drain, daemon=True)
         drain_thread.start()
-        deadline = time.monotonic() + timeout
-        _now = time.monotonic()
+        deadline = started_at + timeout
+        hard_deadline = (
+            started_at + hard_timeout
+            if hard_timeout is not None and hard_timeout > 0
+            else None
+        )
+        last_output_seen = started_at
+        _now = started_at
         _activity_state = {
             "last_touch": _now,
             "start": _now,
         }
+
+        def _close_stdout():
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
 
         # --- Debug tracing (opt-in via HERMES_DEBUG_INTERRUPT=1) -------------
         # Captures loop entry/exit, interrupt state changes, and periodic
@@ -719,29 +771,55 @@ class BaseEnvironment(ABC):
             while proc.poll() is None:
                 _iter_count += 1
                 if is_interrupted():
+                    touch_activity_now("terminal command interrupted; cleaning up")
                     if _DEBUG_INTERRUPT:
                         logger.info(
                             "[interrupt-debug] _wait_for_process INTERRUPT DETECTED "
                             "tid=%s pid=%s iter=%d elapsed=%.1fs — killing process group",
                             _tid, _pid, _iter_count, time.monotonic() - _activity_state["start"],
-                        )
+                    )
                     self._kill_process(proc)
+                    _close_stdout()
                     drain_thread.join(timeout=2)
                     return {
                         "output": "".join(output_chunks) + "\n[Command interrupted]",
                         "returncode": 130,
                     }
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if reset_timeout_on_output:
+                    with output_activity_lock:
+                        latest_output = output_activity["last"]
+                    if latest_output > last_output_seen:
+                        last_output_seen = latest_output
+                        deadline = latest_output + timeout
+
+                hit_hard_timeout = hard_deadline is not None and now > hard_deadline
+                hit_activity_timeout = now > deadline
+                if hit_hard_timeout or hit_activity_timeout:
                     if _DEBUG_INTERRUPT:
                         logger.info(
                             "[interrupt-debug] _wait_for_process TIMEOUT "
-                            "tid=%s pid=%s iter=%d timeout=%ss",
-                            _tid, _pid, _iter_count, timeout,
+                            "tid=%s pid=%s iter=%d timeout=%ss hard_timeout=%s "
+                            "reset_on_output=%s",
+                            _tid, _pid, _iter_count, timeout, hard_timeout,
+                            reset_timeout_on_output,
                         )
+                    if hit_hard_timeout:
+                        timeout_detail = (
+                            f"after {hard_timeout:g}s total runtime (foreground limit)"
+                        )
+                    elif reset_timeout_on_output:
+                        timeout_detail = f"after {timeout}s without output"
+                    else:
+                        timeout_detail = f"after {timeout}s"
+                    touch_activity_now(
+                        f"terminal command timed out {timeout_detail}; cleaning up"
+                    )
                     self._kill_process(proc)
+                    _close_stdout()
                     drain_thread.join(timeout=2)
                     partial = "".join(output_chunks)
-                    timeout_msg = f"\n[Command timed out after {timeout}s]"
+                    timeout_msg = f"\n[Command timed out {timeout_detail}]"
                     return {
                         "output": partial + timeout_msg
                         if partial
@@ -794,9 +872,11 @@ class BaseEnvironment(ABC):
                     "tid=%s pid=%s iter=%d elapsed=%.1fs — killing subprocess group before re-raise",
                     _tid, _pid, _iter_count,
                     time.monotonic() - _activity_state["start"],
-                )
+            )
             try:
+                touch_activity_now("terminal command interrupted; cleaning up")
                 self._kill_process(proc)
+                _close_stdout()
                 drain_thread.join(timeout=2)
             except Exception:
                 pass  # cleanup is best-effort
@@ -807,10 +887,7 @@ class BaseEnvironment(ABC):
         # it means the non-blocking loop itself stopped cooperating.
         drain_thread.join(timeout=2)
 
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
+        _close_stdout()
 
         if _DEBUG_INTERRUPT:
             logger.info(
@@ -898,6 +975,8 @@ class BaseEnvironment(ABC):
         timeout: int | None = None,
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
+        reset_timeout_on_output: bool = False,
+        hard_timeout: float | None = None,
     ) -> dict:
         """Execute a command, return {"output": str, "returncode": int}."""
         self._before_execute()
@@ -933,7 +1012,12 @@ class BaseEnvironment(ABC):
         proc = self._run_bash(
             wrapped, login=login, timeout=effective_timeout, stdin_data=effective_stdin
         )
-        result = self._wait_for_process(proc, timeout=effective_timeout)
+        result = self._wait_for_process(
+            proc,
+            timeout=effective_timeout,
+            reset_timeout_on_output=reset_timeout_on_output,
+            hard_timeout=hard_timeout,
+        )
         self._update_cwd(result)
 
         return result

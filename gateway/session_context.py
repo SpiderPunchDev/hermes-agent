@@ -107,6 +107,15 @@ _SESSION_PROFILE: ContextVar = ContextVar("HERMES_SESSION_PROFILE", default=_UNS
 # propagates that into this contextvar at session-bind time.
 _SESSION_ASYNC_DELIVERY: ContextVar = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_UNSET)
 
+# True only while a gateway turn is processing an async-delegation completion.
+# The flag is deliberately task-local: gateway sessions run concurrently, and
+# run_agent executes tools in worker threads via copy_context(). A completion
+# turn may consume its one-shot result, but it must not recursively launch a new
+# background delegation and create a self-sustaining review loop.
+_ASYNC_DELEGATION_COMPLETION_TURN: ContextVar = ContextVar(
+    "HERMES_ASYNC_DELEGATION_COMPLETION_TURN", default=False
+)
+
 # Cron auto-delivery vars — set per-job in run_job() so concurrent jobs
 # don't clobber each other's delivery targets.
 _CRON_AUTO_DELIVER_PLATFORM: ContextVar = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
@@ -234,6 +243,7 @@ def clear_session_vars(tokens: list) -> None:
     # behavior (CLI / unaware paths), not be mistaken for an opted-out
     # stateless adapter.
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
+    _ASYNC_DELEGATION_COMPLETION_TURN.set(False)
     try:
         from agent.runtime_cwd import clear_session_cwd
 
@@ -282,6 +292,7 @@ def reset_session_vars() -> None:
     # same inheritance-leak reason as the mapped vars above — see clear_session_vars,
     # which resets this var on the handler-exit path for the symmetric concern.
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
+    _ASYNC_DELEGATION_COMPLETION_TURN.set(False)
     try:
         from agent.runtime_cwd import clear_session_cwd
 
@@ -333,3 +344,18 @@ def async_delivery_supported() -> bool:
     if value is _UNSET:
         return True
     return bool(value)
+
+
+def bind_async_delegation_completion_turn(active: bool):
+    """Bind whether the current agent turn came from a delegation completion."""
+    return _ASYNC_DELEGATION_COMPLETION_TURN.set(bool(active))
+
+
+def reset_async_delegation_completion_turn(token) -> None:
+    """Restore the completion-turn flag after the current agent run finishes."""
+    _ASYNC_DELEGATION_COMPLETION_TURN.reset(token)
+
+
+def async_delegation_completion_turn_active() -> bool:
+    """Return True when tools are running for a synthetic completion turn."""
+    return bool(_ASYNC_DELEGATION_COMPLETION_TURN.get())

@@ -4305,6 +4305,33 @@ class GatewaySlashCommandsMixin:
         lines.append("Invoke a bundle with `/<slug>` to load all its skills.")
         return "\n".join(lines)
 
+    @staticmethod
+    def _format_pending_approval_status(pending: list[dict]) -> str:
+        """Render pending dangerous-command approvals for chat."""
+        if not pending:
+            return t("gateway.approve.no_pending")
+
+        lines = ["Pending command approvals:"]
+        now = time.time()
+        for idx, approval in enumerate(pending, start=1):
+            approval_id = approval.get("approval_id") or "unknown"
+            description = approval.get("description") or "dangerous command"
+            command = str(approval.get("command") or "").replace("\n", " ")
+            if len(command) > 140:
+                command = command[:137] + "..."
+            expires_at = approval.get("expires_at")
+            if isinstance(expires_at, (int, float)):
+                remaining = max(0, int(expires_at - now))
+                expiry = f", expires in {remaining}s"
+            else:
+                expiry = ""
+            lines.append(
+                f"{idx}. `{approval_id}`{expiry} - {description}\n"
+                f"   `{command}`"
+            )
+        lines.append("Use `/approve <id>`, `/approve <id> session`, `/deny <id>`, or `/approve all`.")
+        return "\n".join(lines)
+
     async def _handle_approve_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /approve command — unblock waiting agent thread(s).
 
@@ -4330,6 +4357,7 @@ class GatewaySlashCommandsMixin:
 
         from tools.approval import (
             resolve_gateway_approval, has_blocking_approval,
+            list_gateway_approvals,
         )
 
         if not has_blocking_approval(session_key):
@@ -4338,10 +4366,22 @@ class GatewaySlashCommandsMixin:
                 return t("gateway.approval_expired")
             return t("gateway.approve.no_pending")
 
-        # Parse args: support "all", "all session", "all always", "session", "always"
-        args = event.get_command_args().strip().lower().split()
+        # Parse args: support "all", "all session", "<id>", "<id> session",
+        # "session", "always", and "status".
+        raw_args = event.get_command_args().strip().split()
+        args = [a.lower() for a in raw_args]
+        if any(a in {"status", "list", "pending"} for a in args):
+            return self._format_pending_approval_status(list_gateway_approvals(session_key))
+
         resolve_all = "all" in args
         remaining = [a for a in args if a != "all"]
+        scope_words = {"session", "ses", "always", "permanent", "permanently"}
+        control_words = scope_words | {"all", "status", "list", "pending"}
+        approval_id = None
+        for raw_arg in raw_args:
+            if raw_arg.lower() not in control_words:
+                approval_id = raw_arg
+                break
 
         if any(a in {"always", "permanent", "permanently"} for a in remaining):
             choice = "always"
@@ -4350,8 +4390,15 @@ class GatewaySlashCommandsMixin:
         else:
             choice = "once"
 
-        count = resolve_gateway_approval(session_key, choice, resolve_all=resolve_all)
+        count = resolve_gateway_approval(
+            session_key,
+            choice,
+            resolve_all=resolve_all,
+            approval_id=None if resolve_all else approval_id,
+        )
         if not count:
+            if approval_id:
+                return f"No pending command with approval ID `{approval_id}`."
             return t("gateway.approve.no_pending")
 
         # Resume typing indicator — agent is about to continue processing.
@@ -4379,6 +4426,7 @@ class GatewaySlashCommandsMixin:
 
         from tools.approval import (
             resolve_gateway_approval, has_blocking_approval,
+            list_gateway_approvals,
         )
 
         if not has_blocking_approval(session_key):
@@ -4387,25 +4435,43 @@ class GatewaySlashCommandsMixin:
                 return t("gateway.deny.stale")
             return t("gateway.deny.no_pending")
 
+        raw_args = event.get_command_args().strip()
+        tokens = raw_args.split()
+        lowered = [t.lower() for t in tokens]
+        if any(t in {"status", "list", "pending"} for t in lowered):
+            return self._format_pending_approval_status(list_gateway_approvals(session_key))
+
         # Parse args: a leading "all" token denies every pending command;
         # anything after it (or the whole arg string when "all" is absent) is
         # captured verbatim as the optional deny reason relayed to the agent.
-        raw_args = event.get_command_args().strip()
-        tokens = raw_args.split()
         resolve_all = bool(tokens) and tokens[0].lower() == "all"
+        approval_id = None
         if resolve_all:
             reason = raw_args[len(tokens[0]):].strip()
         else:
-            reason = raw_args
+            pending_ids = {
+                str(item.get("approval_id") or "").strip().lower()
+                for item in list_gateway_approvals(session_key)
+            }
+            first = tokens[0] if tokens else ""
+            first_norm = first.strip().lower()
+            approval_id = (
+                first if first_norm and (first_norm in pending_ids or first_norm.startswith("ap-"))
+                else None
+            )
+            reason = " ".join(tokens[1:]).strip() if approval_id else raw_args
         # Cap to a sane one-liner; the agent only needs a short hint.
         if reason:
             reason = reason[:280].strip()
 
         count = resolve_gateway_approval(
             session_key, "deny", resolve_all=resolve_all,
+            approval_id=None if resolve_all else approval_id,
             reason=reason or None,
         )
         if not count:
+            if not resolve_all and approval_id:
+                return f"No pending command with approval ID `{approval_id}`."
             return t("gateway.deny.no_pending")
 
         # Resume typing indicator — agent continues (with BLOCKED result).

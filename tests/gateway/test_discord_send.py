@@ -1,4 +1,4 @@
-import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import sys
@@ -42,7 +42,7 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
-from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
+from plugins.platforms.discord.adapter import DiscordAdapter, _standalone_send  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -390,50 +390,105 @@ async def test_forum_post_file_creation_failure():
 
 
 # ---------------------------------------------------------------------------
+# Standalone REST media delivery
+# ---------------------------------------------------------------------------
+
+
+class _FakeDiscordFormData:
+    def __init__(self):
+        self.fields = []
+
+    def add_field(self, name, value, **kwargs):
+        self.fields.append({"name": name, "value": value, **kwargs})
+
+
+class _FakeDiscordResponse:
+    def __init__(self, status, payload):
+        self.status = status
+        self._payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def json(self):
+        return self._payload
+
+    async def text(self):
+        return json.dumps(self._payload)
+
+
+class _FakeDiscordClientSession:
+    instances = []
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+        self.posts = []
+        _FakeDiscordClientSession.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def post(self, url, **kwargs):
+        self.posts.append({"url": url, **kwargs})
+        return _FakeDiscordResponse(200, {"id": f"msg-{len(self.posts)}"})
+
+
+@pytest.mark.asyncio
+async def test_standalone_send_batches_media_attachments(monkeypatch, tmp_path):
+    """Standalone REST delivery groups files into Discord's 10 attachment limit."""
+    import aiohttp
+
+    media_files = []
+    for idx in range(12):
+        path = tmp_path / f"image-{idx}.png"
+        path.write_bytes(f"png-{idx}".encode())
+        media_files.append((str(path), False))
+
+    _FakeDiscordClientSession.instances = []
+    monkeypatch.setattr(aiohttp, "ClientSession", _FakeDiscordClientSession)
+    monkeypatch.setattr(aiohttp, "FormData", _FakeDiscordFormData)
+
+    result = await _standalone_send(
+        SimpleNamespace(token="test-token"),
+        "channel-123",
+        "caption",
+        thread_id="thread-456",
+        media_files=media_files,
+    )
+
+    assert result["success"] is True
+    assert result["message_id"] == "msg-2"
+    session = _FakeDiscordClientSession.instances[-1]
+    assert len(session.posts) == 2
+
+    first_form = session.posts[0]["data"]
+    first_payload = json.loads(first_form.fields[0]["value"])
+    assert first_payload["content"] == "caption"
+    assert len(first_payload["attachments"]) == 10
+    assert [field["name"] for field in first_form.fields[1:]] == [f"files[{i}]" for i in range(10)]
+
+    second_form = session.posts[1]["data"]
+    second_payload = json.loads(second_form.fields[0]["value"])
+    assert second_payload["content"] == ""
+    assert len(second_payload["attachments"]) == 2
+    assert [field["name"] for field in second_form.fields[1:]] == ["files[0]", "files[1]"]
+
+
+# ---------------------------------------------------------------------------
 # Typing indicator task lifecycle
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_typing_task_removed_after_api_error():
-    """When typing API call fails, stale task must be removed so typing can restart."""
-    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
-    adapter._client = MagicMock()
-    adapter._client.http = MagicMock()
-    adapter._client.http.request = AsyncMock(side_effect=Exception("rate limited"))
-    adapter._typing_tasks = {}
-
-    await adapter.send_typing("12345")
-    await asyncio.sleep(0.1)
-
-    assert "12345" not in adapter._typing_tasks, \
-        "Stale task should be removed after API error"
-
-
-@pytest.mark.asyncio
-async def test_typing_restartable_after_error():
-    """After a typing error, send_typing should start a new task (not blocked by stale entry)."""
-    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
-    adapter._client = MagicMock()
-    adapter._client.http = MagicMock()
-    adapter._typing_tasks = {}
-
-    # First call fails
-    adapter._client.http.request = AsyncMock(side_effect=Exception("503"))
-    await adapter.send_typing("12345")
-    await asyncio.sleep(0.1)
-
-    # Second call should work
-    adapter._client.http.request = AsyncMock()
-    await adapter.send_typing("12345")
-
-    assert "12345" in adapter._typing_tasks, \
-        "Should restart typing after previous failure"
-
-
-@pytest.mark.asyncio
-async def test_typing_stop_cleans_up():
-    """stop_typing should remove the task from _typing_tasks."""
+async def test_send_typing_is_one_shot_and_leaves_no_background_task():
+    """send_typing should emit one Discord typing event per call."""
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
     adapter._client = MagicMock()
     adapter._client.http = MagicMock()
@@ -441,7 +496,38 @@ async def test_typing_stop_cleans_up():
     adapter._typing_tasks = {}
 
     await adapter.send_typing("12345")
-    assert "12345" in adapter._typing_tasks
+
+    adapter._client.http.request.assert_awaited_once()
+    assert adapter._typing_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_send_typing_repeated_calls_each_hit_discord_endpoint():
+    """The generic keep-typing loop calls send_typing repeatedly."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._client = MagicMock()
+    adapter._client.http = MagicMock()
+    adapter._client.http.request = AsyncMock()
+    adapter._typing_tasks = {}
+
+    await adapter.send_typing("12345")
+    await adapter.send_typing("12345")
+
+    assert adapter._client.http.request.await_count == 2
+    assert adapter._typing_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_stop_typing_is_noop_without_discord_background_task():
+    """Discord typing is transient; stop_typing should not need cleanup work."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._client = MagicMock()
+    adapter._client.http = MagicMock()
+    adapter._client.http.request = AsyncMock()
+    adapter._typing_tasks = {}
+
+    await adapter.send_typing("12345")
+    assert adapter._typing_tasks == {}
 
     await adapter.stop_typing("12345")
-    assert "12345" not in adapter._typing_tasks
+    assert adapter._typing_tasks == {}

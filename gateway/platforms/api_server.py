@@ -4587,13 +4587,19 @@ class APIServerAdapter(BasePlatformAdapter):
             _coerce_request_bool(body.get("all"), default=False)
             or _coerce_request_bool(body.get("resolve_all"), default=False)
         )
+        approval_id = body.get("approval_id") or body.get("id")
+        if approval_id is not None:
+            approval_id = str(approval_id).strip() or None
         try:
             from tools.approval import resolve_gateway_approval
 
+            resolve_kwargs = {"resolve_all": resolve_all}
+            if not resolve_all and approval_id:
+                resolve_kwargs["approval_id"] = approval_id
             resolved = resolve_gateway_approval(
                 approval_session_key,
                 choice,
-                resolve_all=resolve_all,
+                **resolve_kwargs,
             )
         except Exception as exc:
             logger.exception("[api_server] approval resolution failed for run %s", run_id)

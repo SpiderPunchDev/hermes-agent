@@ -14,6 +14,7 @@ import functools
 import logging
 import os
 import re
+import secrets
 import shlex
 import sys
 import threading
@@ -712,6 +713,27 @@ DANGEROUS_PATTERNS = [
     (r'\bgit\s+reset\s+--h(?:a(?:r(?:d)?)?)?\b', "git reset --hard (destroys uncommitted changes)"),
     (r'\bgit\s+push\b.*--forc[a-z]*\b', "git force push (rewrites remote history)"),
     (r'\bgit\s+push\b.*-f\b', "git force push short flag (rewrites remote history)"),
+    # Repo publication boundaries. Added 2026-07-12 after an autonomous session
+    # pushed and self-merged PRs #20-#26 to Reprint main overnight under the
+    # operator's identity; re-scoped same day per Dan: feature-branch pushes and
+    # PR creation flow WITHOUT approval (the merge is the human control point),
+    # while anything that can land commits on main still prompts. With GitHub
+    # branch protection not enabled, an ungated `git push origin main` would
+    # bypass the PR flow entirely — so pushes that name main/master are gated,
+    # and so are pushes whose target is ambiguous (bare `git push`, or
+    # `git push <remote>` with no branch: both resolve from the CURRENT branch,
+    # which a regex cannot see — name the branch, e.g. `git push origin feat/x`).
+    # Force-push patterns above keep their own keys so an "always" approval here
+    # never silently covers history rewrites. The leading flags group mirrors
+    # the `hermes ... gateway` pattern: global flags with an optional value
+    # (`git -C <path> push`) cannot slip past, while subcommand words
+    # (`git stash push`) do not match.
+    (r'\bgit\s+(?:-{1,2}\S+(?:\s+\S+)?\s+)*push\b[^;|&\n]*\s(?:\S+:)?(?:main|master)\b', "git push targeting main/master"),
+    (r'\bgit\s+(?:-{1,2}\S+(?:\s+\S+)?\s+)*push(?:\s+-{1,2}[^\s;|&]+)*\s*(?:$|[;|&])', "bare git push (current-branch target is ambiguous — name the branch, e.g. git push origin feat/x)"),
+    (r'\bgit\s+(?:-{1,2}\S+(?:\s+\S+)?\s+)*push(?:\s+-{1,2}[^\s;|&]+)*\s+(?!-)[^\s;|&]+\s*(?:$|[;|&])', "git push with remote but no branch (pushes the current branch — name the branch explicitly)"),
+    (r'\bgh\s+pr\s+merge\b', "gh pr merge (merges a pull request)"),
+    (r'\bgh\s+pr\s+review\b.*--approve', "gh pr review --approve (approves a pull request)"),
+    (r'\bgh\s+api\b.*pulls/[^\s/]+/merge', "merge a pull request via gh api"),
     (r'\bgit\s+clean\s+-[^\s]*f', "git clean with force (deletes untracked files)"),
     (r'\bgit\s+branch\s+-D\b', "git branch force delete"),
     # `-D` is shorthand for `-d --force`; the long-flag spellings
@@ -1434,6 +1456,15 @@ _gateway_queues: dict[str, list] = {}        # session_key → [_ApprovalEntry, 
 _gateway_notify_cbs: dict[str, object] = {}  # session_key → callable(approval_data)
 
 
+def _normalize_approval_id(approval_id: object) -> str:
+    return str(approval_id or "").strip().lower()
+
+
+def _new_approval_id() -> str:
+    # Short enough to type in chat, long enough to avoid practical collisions.
+    return f"ap-{secrets.token_hex(3)}"
+
+
 def register_gateway_notify(session_key: str, cb) -> None:
     """Register a per-session callback for sending approval requests to the user.
 
@@ -1461,7 +1492,8 @@ def unregister_gateway_notify(session_key: str) -> None:
 
 def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
-                             reason: Optional[str] = None) -> int:
+                             reason: Optional[str] = None,
+                             approval_id: Optional[str] = None) -> int:
     """Called by the gateway's /approve or /deny handler to unblock
     waiting agent thread(s).
 
@@ -1469,12 +1501,16 @@ def resolve_gateway_approval(session_key: str, choice: str,
     resolved at once (``/approve all``).  Otherwise only the oldest one
     is resolved (FIFO).
 
+    When *approval_id* is supplied, only the matching pending approval is
+    resolved.
+
     *reason* is an optional free-text explanation attached to an explicit
     deny (``/deny <reason>``).  It is relayed back to the agent in the
     BLOCKED message so it can adapt instead of only hearing "denied".
 
     Returns the number of approvals resolved (0 means nothing was pending).
     """
+    target_id = _normalize_approval_id(approval_id)
     with _lock:
         queue = _gateway_queues.get(session_key)
         if not queue:
@@ -1482,6 +1518,15 @@ def resolve_gateway_approval(session_key: str, choice: str,
         if resolve_all:
             targets = list(queue)
             queue.clear()
+        elif target_id:
+            targets = []
+            for idx, entry in enumerate(list(queue)):
+                if _normalize_approval_id(entry.data.get("approval_id")) == target_id:
+                    targets = [entry]
+                    del queue[idx]
+                    break
+            if not targets:
+                return 0
         else:
             targets = [queue.pop(0)]
         if not queue:
@@ -1499,6 +1544,12 @@ def has_blocking_approval(session_key: str) -> bool:
     """Check if a session has one or more blocking gateway approvals waiting."""
     with _lock:
         return bool(_gateway_queues.get(session_key))
+
+
+def list_gateway_approvals(session_key: str) -> list[dict]:
+    """Return snapshots of pending gateway approvals for a session."""
+    with _lock:
+        return [dict(entry.data) for entry in _gateway_queues.get(session_key, [])]
 
 
 def submit_pending(session_key: str, approval: dict):
@@ -2178,6 +2229,21 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     description = approval_data.get("description", "")
     primary_key = approval_data.get("pattern_key", "")
     all_keys = approval_data.get("pattern_keys", [primary_key])
+    timeout = _get_approval_config().get("gateway_timeout", 300)
+    try:
+        timeout = int(timeout)
+    except (ValueError, TypeError):
+        timeout = 300
+    timeout = max(timeout, 0)
+    created_at = time.time()
+    approval_id = str(approval_data.get("approval_id") or _new_approval_id())
+    approval_data.update({
+        "approval_id": approval_id,
+        "session_key": session_key,
+        "created_at": created_at,
+        "expires_at": created_at + timeout,
+        "timeout_seconds": timeout,
+    })
 
     entry = _ApprovalEntry(approval_data)
     with _lock:
@@ -2199,6 +2265,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
         description=description,
         pattern_key=primary_key,
         pattern_keys=list(all_keys),
+        approval_id=approval_id,
         session_key=session_key,
         surface=surface,
     )
@@ -2215,12 +2282,6 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     # slices so we can fire activity heartbeats every ~10s to the agent's
     # inactivity tracker — otherwise the gateway watchdog kills the agent
     # while the user is still responding. Mirrors _wait_for_process() cadence.
-    timeout = _get_approval_config().get("gateway_timeout", 300)
-    try:
-        timeout = int(timeout)
-    except (ValueError, TypeError):
-        timeout = 300
-
     try:
         from tools.environments.base import touch_activity_if_due
     except Exception:  # pragma: no cover
@@ -2270,11 +2331,17 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
         description=description,
         pattern_key=primary_key,
         pattern_keys=list(all_keys),
+        approval_id=approval_id,
         session_key=session_key,
         surface=surface,
         choice=_outcome,
     )
-    return {"resolved": resolved, "choice": choice, "reason": entry.reason}
+    return {
+        "resolved": resolved,
+        "choice": choice,
+        "reason": entry.reason,
+        "approval_id": approval_id,
+    }
 
 
 def check_all_command_guards(command: str, env_type: str,
@@ -2554,10 +2621,12 @@ def check_all_command_guards(command: str, env_type: str,
                     "message": "BLOCKED: Failed to send approval request to user. Do NOT retry.",
                     "pattern_key": primary_key,
                     "description": combined_desc,
+                    "approval_id": decision.get("approval_id"),
                 }
             resolved = decision["resolved"]
             choice = decision["choice"]
             deny_reason = decision.get("reason")
+            approval_id = decision.get("approval_id")
 
             if not resolved or choice is None or choice == "deny":
                 # Consent contract: silence is NOT consent, and an explicit
@@ -2592,6 +2661,7 @@ def check_all_command_guards(command: str, env_type: str,
                     ),
                     "pattern_key": primary_key,
                     "description": combined_desc,
+                    "approval_id": approval_id,
                     "outcome": outcome,
                     "user_consent": False,
                     "deny_reason": deny_reason,
@@ -2609,7 +2679,8 @@ def check_all_command_guards(command: str, env_type: str,
                 # single time only, matching the CLI's behavior.
 
             return {"approved": True, "message": None,
-                    "user_approved": True, "description": combined_desc}
+                    "user_approved": True, "description": combined_desc,
+                    "approval_id": approval_id}
 
         # Fallback: no gateway callback registered (e.g. cron, batch).
         # Return approval_required for backward compat. Redact secrets in the
@@ -2854,11 +2925,13 @@ def check_execute_code_guard(code: str, env_type: str,
             "description": description,
             "outcome": "notify_failed",
             "user_consent": False,
+            "approval_id": decision.get("approval_id"),
         }
 
     resolved = decision["resolved"]
     choice = decision["choice"]
     deny_reason = decision.get("reason")
+    approval_id = decision.get("approval_id")
 
     if not resolved or choice is None or choice == "deny":
         reason = "timed out without user response" if not resolved else "denied by user"
@@ -2879,6 +2952,7 @@ def check_execute_code_guard(code: str, env_type: str,
             "outcome": "timeout" if not resolved else "denied",
             "user_consent": False,
             "deny_reason": deny_reason,
+            "approval_id": approval_id,
         }
 
     # Approved — persist based on scope (same logic as check_all_command_guards).
@@ -2891,7 +2965,8 @@ def check_execute_code_guard(code: str, env_type: str,
     # choice == "once": no persistence — approval lasts this single call only.
 
     return {"approved": True, "message": None,
-            "user_approved": True, "description": description}
+            "user_approved": True, "description": description,
+            "approval_id": approval_id}
 
 
 # =========================================================================

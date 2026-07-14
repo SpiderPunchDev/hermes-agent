@@ -965,7 +965,7 @@ Do NOT use echo/cat heredoc to create files — use write_file instead.
 Reserve terminal for: builds, installs, git, processes, scripts, network, package managers, and anything that needs a shell.
 Because exported environment state persists, activate a virtualenv or export setup variables once per session; do not re-source the same environment before every command unless a command proves the shell state was reset.
 
-Foreground (default): Commands return INSTANTLY when done, even if the timeout is high. Set timeout=300 for long builds/scripts — you'll still get the result in seconds if it's fast. Prefer foreground for short commands.
+Foreground (default): Commands return INSTANTLY when done, even if the timeout is high. The timeout is an OUTPUT-INACTIVITY limit: a command that keeps printing progress may continue, up to the foreground hard cap. Set timeout=300 for long silent build steps — you'll still get the result in seconds if it's fast. Prefer foreground for short commands.
 Background: Set background=true to get a session_id. Almost always pair with notify_on_complete=true — bg without notify runs SILENTLY and you have no way to learn it finished short of calling process(action='poll') yourself. Two legitimate uses:
   (1) Long-lived processes that never exit (servers, watchers, daemons) — silent is correct, there's no exit to notify on.
   (2) Long-running bounded tasks (tests, builds, deploys, CI pollers, batch jobs) — MUST set notify_on_complete=true. Without it you'll either forget to poll or sit blocked waiting for the user to surface the result.
@@ -981,6 +981,7 @@ Do NOT use vim/nano/interactive tools without pty=true — they hang without a p
 # Global state for environment lifecycle management
 _active_environments: Dict[str, Any] = {}
 _last_activity: Dict[str, float] = {}
+_active_foreground_commands: Dict[str, int] = {}
 _env_lock = threading.Lock()
 _creation_locks: Dict[str, threading.Lock] = {}  # Per-task locks for sandbox creation
 _creation_locks_lock = threading.Lock()  # Protects _creation_locks dict itself
@@ -1539,6 +1540,30 @@ def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
         )
 
 
+def _mark_foreground_command_start(task_id: str) -> None:
+    now = time.time()
+    with _env_lock:
+        _active_foreground_commands[task_id] = _active_foreground_commands.get(task_id, 0) + 1
+        _last_activity[task_id] = now
+
+
+def _touch_foreground_command(task_id: str) -> None:
+    with _env_lock:
+        if _active_foreground_commands.get(task_id, 0) > 0:
+            _last_activity[task_id] = time.time()
+
+
+def _mark_foreground_command_done(task_id: str) -> None:
+    now = time.time()
+    with _env_lock:
+        active_count = _active_foreground_commands.get(task_id, 0)
+        if active_count <= 1:
+            _active_foreground_commands.pop(task_id, None)
+        else:
+            _active_foreground_commands[task_id] = active_count - 1
+        _last_activity[task_id] = now
+
+
 def _cleanup_inactive_envs(lifetime_seconds: int = 300):
     """Clean up environments that have been inactive for longer than lifetime_seconds."""
     current_time = time.time()
@@ -1561,6 +1586,9 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
 
     with _env_lock:
         for task_id, last_time in list(_last_activity.items()):
+            if _active_foreground_commands.get(task_id, 0) > 0:
+                _last_activity[task_id] = current_time
+                continue
             if current_time - last_time > lifetime_seconds:
                 env = _active_environments.pop(task_id, None)
                 _last_activity.pop(task_id, None)
@@ -1719,6 +1747,7 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
     with _env_lock:
         env = _active_environments.pop(task_id, None)
         _last_activity.pop(task_id, None)
+        _active_foreground_commands.pop(task_id, None)
 
     # Clean up per-task creation lock
     with _creation_locks_lock:
@@ -2025,7 +2054,8 @@ def terminal_tool(
     Args:
         command: The command to execute
         background: Whether to run in background (default: False)
-        timeout: Command timeout in seconds (default: from config)
+        timeout: Maximum seconds without output for foreground commands
+            (default: from config). A separate foreground hard cap still applies.
         task_id: Unique identifier for environment isolation (optional)
         session_id: Conversation/session identifier for durable observability
         force: If True, skip dangerous command check (use after user confirms)
@@ -2610,6 +2640,11 @@ def terminal_tool(
             retry_count = 0
             result = None
             command_cwd = None
+            from tools.environments.base import set_liveness_callback, touch_activity_now
+
+            def _touch_terminal_activity(label: str) -> None:
+                _touch_foreground_command(effective_task_id)
+                touch_activity_now(label)
 
             # Clean interrupt slate for an approved command, ONCE before the
             # retry loop: drop a stale bit that landed on this thread during the
@@ -2631,11 +2666,22 @@ def terminal_tool(
                     execute_kwargs = {
                         "timeout": effective_timeout,
                         "cwd": command_cwd,
+                        "reset_timeout_on_output": True,
+                        "hard_timeout": max(effective_timeout, FOREGROUND_MAX_TIMEOUT),
                     }
-                    result = env.execute(command, **execute_kwargs)
+                    _mark_foreground_command_start(effective_task_id)
+                    set_liveness_callback(
+                        lambda _label, task_id=effective_task_id: _touch_foreground_command(task_id)
+                    )
+                    try:
+                        result = env.execute(command, **execute_kwargs)
+                    finally:
+                        set_liveness_callback(None)
+                        _mark_foreground_command_done(effective_task_id)
                 except Exception as e:
                     error_str = str(e).lower()
                     if "timeout" in error_str:
+                        _touch_terminal_activity("terminal command timed out; returning error")
                         return json.dumps({
                             "output": "",
                             "exit_code": 124,
@@ -2646,6 +2692,7 @@ def terminal_tool(
                     if retry_count < max_retries:
                         retry_count += 1
                         wait_time = 2 ** retry_count
+                        _touch_terminal_activity("terminal command failed; retrying")
                         logger.warning("Execution error, retrying in %ds (attempt %d/%d) - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
                                        wait_time, retry_count, max_retries, _safe_command_preview(command), type(e).__name__, e, effective_task_id, env_type)
                         time.sleep(wait_time)
@@ -2653,6 +2700,7 @@ def terminal_tool(
                     
                     logger.error("Execution failed after %d retries - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
                                  max_retries, _safe_command_preview(command), type(e).__name__, e, effective_task_id, env_type)
+                    _touch_terminal_activity("terminal command failed; returning error")
                     return json.dumps({
                         "output": "",
                         "exit_code": -1,
@@ -2736,11 +2784,14 @@ def terminal_tool(
             # Interpret non-zero exit codes that aren't real errors
             # (e.g. grep=1 means "no matches", diff=1 means "files differ")
             exit_note = _interpret_exit_code(command, returncode)
+            timeout_error = None
+            if returncode == 124 and "timed out" in output.lower():
+                timeout_error = f"Command timed out after {effective_timeout} seconds"
 
             result_dict = {
                 "output": output,
                 "exit_code": returncode,
-                "error": None,
+                "error": timeout_error,
             }
             try:
                 from agent.verification_evidence import record_terminal_result
@@ -2976,7 +3027,7 @@ TERMINAL_SCHEMA = {
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds to wait (default: 180, foreground max: {FOREGROUND_MAX_TIMEOUT}). Returns INSTANTLY when command finishes — set high for long tasks, you won't wait unnecessarily. Foreground timeout above {FOREGROUND_MAX_TIMEOUT}s is rejected; use background=true for longer commands.",
+                "description": f"Max seconds without output (default: 180; foreground hard runtime cap: {FOREGROUND_MAX_TIMEOUT}). Output-producing commands may continue until the hard cap. Returns INSTANTLY when a command finishes. Values above {FOREGROUND_MAX_TIMEOUT}s are rejected; use background=true for longer commands.",
                 "minimum": 1
             },
             "workdir": {

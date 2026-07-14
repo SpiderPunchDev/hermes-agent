@@ -155,6 +155,44 @@ class TestBlockingGatewayApproval:
         assert not e2.event.is_set()
         assert len(_gateway_queues[session_key]) == 1
 
+    def test_resolve_by_approval_id_only_unblocks_matching_entry(self):
+        """resolve_gateway_approval can target one pending approval by ID."""
+        from tools.approval import (
+            resolve_gateway_approval,
+            _ApprovalEntry, _gateway_queues,
+        )
+        session_key = "test-id-target"
+        e1 = _ApprovalEntry({"command": "first", "approval_id": "ap-first"})
+        e2 = _ApprovalEntry({"command": "second", "approval_id": "ap-second"})
+        _gateway_queues[session_key] = [e1, e2]
+
+        count = resolve_gateway_approval(
+            session_key, "once", approval_id="ap-second"
+        )
+
+        assert count == 1
+        assert not e1.event.is_set()
+        assert e2.event.is_set()
+        assert e2.result == "once"
+        assert _gateway_queues[session_key] == [e1]
+
+    def test_resolve_unknown_approval_id_leaves_queue_unchanged(self):
+        from tools.approval import (
+            resolve_gateway_approval,
+            _ApprovalEntry, _gateway_queues,
+        )
+        session_key = "test-id-miss"
+        entry = _ApprovalEntry({"command": "cmd", "approval_id": "ap-known"})
+        _gateway_queues[session_key] = [entry]
+
+        count = resolve_gateway_approval(
+            session_key, "once", approval_id="ap-missing"
+        )
+
+        assert count == 0
+        assert not entry.event.is_set()
+        assert _gateway_queues[session_key] == [entry]
+
     def test_unregister_signals_all_entries(self):
         """unregister_gateway_notify signals all waiting entries to prevent hangs."""
         from tools.approval import (
@@ -234,6 +272,50 @@ class TestApproveCommand:
         assert "2 commands" in result
         assert e1.event.is_set()
         assert e2.event.is_set()
+
+    @pytest.mark.asyncio
+    async def test_approve_id_resolves_matching_pending_approval(self):
+        """/approve <id> resolves the matching command, not FIFO."""
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        runner = _make_runner()
+        source = _make_source()
+        session_key = runner._session_key_for_source(source)
+
+        e1 = _ApprovalEntry({"command": "cmd1", "approval_id": "ap-one"})
+        e2 = _ApprovalEntry({"command": "cmd2", "approval_id": "ap-two"})
+        _gateway_queues[session_key] = [e1, e2]
+
+        result = await runner._handle_approve_command(_make_event("/approve ap-two"))
+
+        assert "approved" in result.lower()
+        assert not e1.event.is_set()
+        assert e2.event.is_set()
+        assert e2.result == "once"
+
+    @pytest.mark.asyncio
+    async def test_approve_status_lists_pending_approval_ids(self):
+        """/approve status shows pending approval IDs and command previews."""
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        runner = _make_runner()
+        source = _make_source()
+        session_key = runner._session_key_for_source(source)
+
+        _gateway_queues[session_key] = [
+            _ApprovalEntry({
+                "command": "git branch -d old-branch",
+                "approval_id": "ap-abc123",
+                "description": "git branch safe delete",
+                "expires_at": time.time() + 30,
+            })
+        ]
+
+        result = await runner._handle_approve_command(_make_event("/approve status"))
+
+        assert "ap-abc123" in result
+        assert "git branch -d old-branch" in result
+        assert "/approve <id>" in result
 
     @pytest.mark.asyncio
     async def test_approve_all_session(self):
@@ -316,6 +398,26 @@ class TestDenyCommand:
         result = await runner._handle_deny_command(_make_event("/deny all"))
         assert "2 commands" in result
         assert all(e.result == "deny" for e in [e1, e2])
+
+    @pytest.mark.asyncio
+    async def test_deny_id_resolves_matching_pending_approval(self):
+        """/deny <id> denies the matching command, not FIFO."""
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        runner = _make_runner()
+        source = _make_source()
+        session_key = runner._session_key_for_source(source)
+
+        e1 = _ApprovalEntry({"command": "cmd1", "approval_id": "ap-one"})
+        e2 = _ApprovalEntry({"command": "cmd2", "approval_id": "ap-two"})
+        _gateway_queues[session_key] = [e1, e2]
+
+        result = await runner._handle_deny_command(_make_event("/deny ap-two"))
+
+        assert "denied" in result.lower()
+        assert not e1.event.is_set()
+        assert e2.event.is_set()
+        assert e2.result == "deny"
 
     @pytest.mark.asyncio
     async def test_deny_no_pending(self):

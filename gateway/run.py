@@ -2813,6 +2813,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             logger.debug("could not set multiplex-active flag", exc_info=True)
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
+        # Last authorized, user-originated inbound per session. Async delegation
+        # completions compare their dispatch time against this clock so a late
+        # review result cannot reopen an agent turn after the user has moved on.
+        self._latest_external_message_at: Dict[str, float] = {}
         # Multi-profile multiplexing: adapters for NON-default profiles live
         # here, keyed by profile name then Platform. self.adapters stays the
         # default/active profile's map so the ~93 existing self.adapters[...]
@@ -8855,6 +8859,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+        if not is_internal and _quick_key:
+            latest_external = getattr(self, "_latest_external_message_at", None)
+            if latest_external is None:
+                latest_external = self._latest_external_message_at = {}
+            latest_external[_quick_key] = time.time()
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
             raw = (event.text or "").strip()
@@ -11339,6 +11348,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                async_delegation_completion_turn=(
+                    (getattr(event, "metadata", None) or {}).get(
+                        "hermes_internal_event_type"
+                    )
+                    == "async_delegation"
+                ),
             )
 
             # Stop persistent typing indicator now that the agent is done
@@ -15138,6 +15153,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 source=source,
                 internal=True,
                 message_id=str(evt.get("message_id") or "").strip() or None,
+                metadata={
+                    "hermes_internal_event_type": str(evt.get("type") or ""),
+                },
             )
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
@@ -15148,6 +15166,52 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             await adapter.handle_message(synth_event)
         except Exception as e:
             logger.error("Watch notification injection error: %s", e)
+
+    def _async_delegation_is_superseded(self, evt: dict) -> bool:
+        """Whether a real user message arrived after this task was dispatched."""
+        session_key = str(evt.get("session_key") or "").strip()
+        dispatched_at = evt.get("dispatched_at")
+        latest_external = getattr(self, "_latest_external_message_at", {}).get(session_key)
+        return bool(
+            session_key
+            and isinstance(dispatched_at, (int, float))
+            and isinstance(latest_external, (int, float))
+            and latest_external > dispatched_at
+        )
+
+    async def _deliver_superseded_async_delegation(
+        self,
+        synth_text: str,
+        evt: dict,
+    ) -> None:
+        """Deliver a stale completion as a passive notice, without an agent turn."""
+        source = self._build_process_event_source(evt)
+        if not source:
+            logger.warning(
+                "Dropping superseded async delegation with no routing metadata: %s",
+                evt.get("delegation_id", "unknown"),
+            )
+            return
+        adapter = self._adapter_for_source(source)
+        if not adapter:
+            return
+
+        notice = (
+            "A background review finished after a newer user message arrived. "
+            "Hermes is showing the result for reference, but did not open another "
+            "agent turn or take further action.\n\n"
+            f"{synth_text}"
+        )
+        await adapter.send(
+            source.chat_id,
+            notice,
+            metadata=self._thread_metadata_for_source(source),
+        )
+        logger.info(
+            "Delivered superseded async delegation passively for session=%s delegation=%s",
+            evt.get("session_key", "?"),
+            evt.get("delegation_id", "unknown"),
+        )
 
     def _enrich_async_delegation_routing(self, evt: dict) -> None:
         """Fill platform/chat_id/thread_id/chat_type on an async-delegation event.
@@ -15210,7 +15274,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if not synth_text:
                         continue
                     try:
-                        await self._inject_watch_notification(synth_text, evt)
+                        if self._async_delegation_is_superseded(evt):
+                            await self._deliver_superseded_async_delegation(synth_text, evt)
+                        else:
+                            await self._inject_watch_notification(synth_text, evt)
                     except Exception as e:
                         logger.error("Async delegation injection error: %s", e)
             except Exception as e:
@@ -16621,6 +16688,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[str] = None,
         persist_user_timestamp: Optional[float] = None,
+        async_delegation_completion_turn: bool = False,
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around the agent run.
 
@@ -16631,26 +16699,37 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         multiplexing is off this is a transparent pass-through — zero behavior
         change for single-profile gateways.
         """
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            return await self._run_agent_inner(
-                message, context_prompt, history, source, session_id,
-                session_key=session_key, run_generation=run_generation,
-                _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
-                channel_prompt=channel_prompt, moa_config=moa_config,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-            )
+        from gateway.session_context import (
+            bind_async_delegation_completion_turn,
+            reset_async_delegation_completion_turn,
+        )
 
-        profile_home = self._resolve_profile_home_for_source(source)
-        with _profile_runtime_scope(profile_home):
-            return await self._run_agent_inner(
-                message, context_prompt, history, source, session_id,
-                session_key=session_key, run_generation=run_generation,
-                _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
-                channel_prompt=channel_prompt, moa_config=moa_config,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-            )
+        completion_token = bind_async_delegation_completion_turn(
+            async_delegation_completion_turn
+        )
+        try:
+            if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+                return await self._run_agent_inner(
+                    message, context_prompt, history, source, session_id,
+                    session_key=session_key, run_generation=run_generation,
+                    _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
+                    channel_prompt=channel_prompt, moa_config=moa_config,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                )
+
+            profile_home = self._resolve_profile_home_for_source(source)
+            with _profile_runtime_scope(profile_home):
+                return await self._run_agent_inner(
+                    message, context_prompt, history, source, session_id,
+                    session_key=session_key, run_generation=run_generation,
+                    _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
+                    channel_prompt=channel_prompt, moa_config=moa_config,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                )
+        finally:
+            reset_async_delegation_completion_turn(completion_token)
 
     def _resolve_profile_home_for_source(self, source: SessionSource) -> "Path":
         """Resolve which profile's HERMES_HOME should serve this inbound source.
@@ -18284,6 +18363,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                 cmd = approval_data.get("command", "")
                 desc = approval_data.get("description", "dangerous command")
+                approval_id = approval_data.get("approval_id")
+                timeout_seconds = approval_data.get("timeout_seconds")
+                approval_metadata = dict(_status_thread_metadata or {})
+                if approval_id:
+                    approval_metadata["approval_id"] = approval_id
+                if timeout_seconds is not None:
+                    approval_metadata["approval_timeout_seconds"] = timeout_seconds
 
                 # Redact credentials from the command before displaying it in
                 # the approval prompt — Tirith's findings are already redacted,
@@ -18304,7 +18390,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 command=cmd,
                                 session_key=_approval_session_key,
                                 description=desc,
-                                metadata=_status_thread_metadata,
+                                metadata=approval_metadata,
                             ),
                             _loop_for_step,
                             logger=logger,
@@ -18330,19 +18416,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # Slack threads and reserved by Matrix clients.
                 _p = getattr(_status_adapter, "typed_command_prefix", "/")
                 cmd_preview = cmd[:200] + "..." if len(cmd) > 200 else cmd
+                id_line = f"Approval ID: `{approval_id}`\n" if approval_id else ""
+                timeout_line = (
+                    f"Expires in {timeout_seconds}s.\n"
+                    if isinstance(timeout_seconds, int) and timeout_seconds > 0
+                    else ""
+                )
+                approve_target = f" {approval_id}" if approval_id else ""
                 msg = (
                     f"⚠️ **Dangerous command requires approval:**\n"
+                    f"{id_line}"
+                    f"{timeout_line}"
                     f"```\n{cmd_preview}\n```\n"
                     f"Reason: {desc}\n\n"
-                    f"Reply `{_p}approve` to execute, `{_p}approve session` to approve this pattern "
-                    f"for the session, `{_p}approve always` to approve permanently, or `{_p}deny` to cancel."
+                    f"Reply `{_p}approve{approve_target}` to execute, "
+                    f"`{_p}approve{approve_target} session` to approve this pattern "
+                    f"for the session, `{_p}approve{approve_target} always` to approve permanently, "
+                    f"or `{_p}deny{approve_target}` to cancel."
                 )
                 try:
                     _approval_send_fut = safe_schedule_threadsafe(
                         _status_adapter.send(
                             _status_chat_id,
                             msg,
-                            metadata=_status_thread_metadata,
+                            metadata=approval_metadata,
                         ),
                         _loop_for_step,
                         logger=logger,
@@ -19625,6 +19722,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id,
                     channel_prompt=next_channel_prompt,
+                    async_delegation_completion_turn=(
+                        pending_event is not None
+                        and (getattr(pending_event, "metadata", None) or {}).get(
+                            "hermes_internal_event_type"
+                        )
+                        == "async_delegation"
+                    ),
                 )
                 return _preserve_queued_followup_history_offset(result, followup_result)
         finally:
